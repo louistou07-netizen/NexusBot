@@ -25,6 +25,34 @@ const xpData      = new Map();   // userId => { xp, level }
 const giveaways   = new Map();   // messageId => { prize, endTime, channelId, participants: Set }
 const warnData    = new Map();   // userId => [reasons]
 const pendingAction = new Map(); // userId => { action, targetId }
+const msgData     = new Map();   // userId => messageCount
+
+// ── Sécurité ──
+const spamTracker  = new Map(); // userId => { count, lastMsg, timeout }
+const secConfig    = {
+  antiSpam:    true,   // actif par défaut
+  antiInvite:  true,   // actif par défaut
+  spamLimit:   5,      // nb messages en 5s avant sanction
+};
+
+// ── Tickets config ──
+const ticketConfig = {
+  channelId:    null,  // salon où mettre le bouton
+  staffRoleId:  null,  // rôle qui voit les tickets
+  welcomeMsg:   'Décris ton problème, un membre du staff va te répondre rapidement !',
+};
+
+// ── Bienvenue / Au revoir ──
+const welcomeConfig = {
+  channelId:  null,
+  message:    'Bienvenue sur le serveur {user} ! Tu es le membre n°{count} 🎉',
+  enabled:    false,
+};
+const goodbyeConfig = {
+  channelId:  null,
+  message:    'Au revoir {user}, on espère te revoir bientôt 👋',
+  enabled:    false,
+};
 
 // ─────────────────────────────────────────
 // ENREGISTREMENT DES COMMANDES
@@ -78,6 +106,40 @@ client.once('ready', async () => {
       .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
       .addStringOption(o => o.setName('lot').setDescription('Ce qu\'on gagne').setRequired(true))
       .addIntegerOption(o => o.setName('duree').setDescription('Durée en minutes').setRequired(true)),
+
+    new SlashCommandBuilder()
+      .setName('topmsg')
+      .setDescription('Classement des membres les plus actifs (messages envoyés)'),
+
+    new SlashCommandBuilder()
+      .setName('sondage')
+      .setDescription('Créer un sondage rapide (admin)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+      .addStringOption(o => o.setName('question').setDescription('La question du sondage').setRequired(true))
+      .addStringOption(o => o.setName('choix1').setDescription('Premier choix').setRequired(true))
+      .addStringOption(o => o.setName('choix2').setDescription('Deuxième choix').setRequired(true))
+      .addStringOption(o => o.setName('choix3').setDescription('Troisième choix (optionnel)').setRequired(false))
+      .addStringOption(o => o.setName('choix4').setDescription('Quatrième choix (optionnel)').setRequired(false)),
+
+    new SlashCommandBuilder()
+      .setName('securite')
+      .setDescription('Configurer la sécurité du serveur (anti-spam, anti-invite)')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+    new SlashCommandBuilder()
+      .setName('bienvenue')
+      .setDescription('Configurer le message de bienvenue')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+    new SlashCommandBuilder()
+      .setName('aurevoir')
+      .setDescription('Configurer le message d\'au revoir')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
+
+    new SlashCommandBuilder()
+      .setName('tickets-config')
+      .setDescription('Configurer le système de tickets')
+      .setDefaultMemberPermissions(PermissionFlagsBits.Administrator),
   ];
 
   await client.application.commands.set(commands);
@@ -92,6 +154,61 @@ const xpCooldown = new Set();
 client.on('messageCreate', async (message) => {
   if (message.author.bot || !message.guild) return;
   const userId = message.author.id;
+
+  // Comptage des messages
+  msgData.set(userId, (msgData.get(userId) || 0) + 1);
+
+  // ── ANTI-INVITE ──
+  if (secConfig.antiInvite) {
+    const inviteRegex = /(discord\.gg\/|discord\.com\/invite\/)/i;
+    if (inviteRegex.test(message.content)) {
+      const member = message.member;
+      if (!member.permissions.has(PermissionFlagsBits.Administrator)) {
+        await message.delete().catch(() => {});
+        const warn = await message.channel.send(`⚠️ <@${userId}> Les invitations Discord sont interdites sur ce serveur !`);
+        setTimeout(() => warn.delete().catch(() => {}), 5000);
+        return;
+      }
+    }
+  }
+
+  // ── ANTI-SPAM ──
+  if (secConfig.antiSpam) {
+    const now = Date.now();
+    const tracker = spamTracker.get(userId) || { count: 0, lastMsg: now };
+
+    if (now - tracker.lastMsg < 5000) {
+      tracker.count++;
+    } else {
+      tracker.count = 1;
+    }
+    tracker.lastMsg = now;
+    spamTracker.set(userId, tracker);
+
+    if (tracker.count >= secConfig.spamLimit) {
+      const member = message.member;
+      if (!member.permissions.has(PermissionFlagsBits.Administrator)) {
+        // Supprimer les messages récents
+        const msgs = await message.channel.messages.fetch({ limit: 10 }).catch(() => null);
+        if (msgs) {
+          const toDelete = msgs.filter(m => m.author.id === userId);
+          await message.channel.bulkDelete(toDelete).catch(() => {});
+        }
+        // Avertissement
+        const warns = warnData.get(userId) || [];
+        warns.push('Anti-spam automatique');
+        warnData.set(userId, warns);
+
+        tracker.count = 0;
+        spamTracker.set(userId, tracker);
+
+        const warn = await message.channel.send(`🚨 <@${userId}> **Stop au spam !** Tes messages ont été supprimés. (Avert. ${warns.length})`);
+        setTimeout(() => warn.delete().catch(() => {}), 6000);
+        return;
+      }
+    }
+  }
+
   if (xpCooldown.has(userId)) return;
   xpCooldown.add(userId);
   setTimeout(() => xpCooldown.delete(userId), 60000);
@@ -109,18 +226,55 @@ client.on('messageCreate', async (message) => {
 });
 
 // ─────────────────────────────────────────
-// BIENVENUE
+// BIENVENUE / AU REVOIR
 // ─────────────────────────────────────────
 client.on('guildMemberAdd', async (member) => {
   const guild = member.guild;
-  const channel = guild.channels.cache.find(c =>
-    ['bienvenue','welcome','général','general'].includes(c.name)
-  );
+
+  if (welcomeConfig.enabled && welcomeConfig.channelId) {
+    const channel = guild.channels.cache.get(welcomeConfig.channelId);
+    if (channel) {
+      const msg = welcomeConfig.message
+        .replace('{user}', `<@${member.id}>`)
+        .replace('{username}', member.user.username)
+        .replace('{server}', guild.name)
+        .replace('{count}', guild.memberCount);
+      const embed = new EmbedBuilder()
+        .setColor(0x57F287)
+        .setTitle(`👋 Bienvenue sur ${guild.name} !`)
+        .setDescription(msg)
+        .setThumbnail(member.user.displayAvatarURL())
+        .setTimestamp();
+      channel.send({ embeds: [embed] });
+    }
+  } else {
+    // Fallback si pas configuré
+    const channel = guild.channels.cache.find(c => ['bienvenue','welcome','général','general'].includes(c.name));
+    if (channel) {
+      const embed = new EmbedBuilder()
+        .setColor(0x57F287)
+        .setTitle(`👋 Bienvenue sur ${guild.name} !`)
+        .setDescription(`Salut <@${member.id}> ! Tu es le **${guild.memberCount}ème membre**. Bonne arrivée !`)
+        .setThumbnail(member.user.displayAvatarURL())
+        .setTimestamp();
+      channel.send({ embeds: [embed] });
+    }
+  }
+});
+
+client.on('guildMemberRemove', async (member) => {
+  const guild = member.guild;
+  if (!goodbyeConfig.enabled || !goodbyeConfig.channelId) return;
+  const channel = guild.channels.cache.get(goodbyeConfig.channelId);
   if (!channel) return;
+  const msg = goodbyeConfig.message
+    .replace('{user}', member.user.username)
+    .replace('{username}', member.user.username)
+    .replace('{server}', guild.name);
   const embed = new EmbedBuilder()
-    .setColor(0x57F287)
-    .setTitle(`👋 Bienvenue sur ${guild.name} !`)
-    .setDescription(`Salut <@${member.id}> ! Tu es le **${guild.memberCount}ème membre**. Bonne arrivée !`)
+    .setColor(0xED4245)
+    .setTitle(`👋 Au revoir !`)
+    .setDescription(msg)
     .setThumbnail(member.user.displayAvatarURL())
     .setTimestamp();
   channel.send({ embeds: [embed] });
@@ -262,6 +416,57 @@ async function handleCommand(interaction) {
       giveaways.delete(msg.id);
     }, duree * 60 * 1000);
   }
+
+  // ── CLASSEMENT MESSAGES ──
+  if (cmd === 'topmsg') {
+    const sorted = [...msgData.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 10);
+
+    if (sorted.length === 0) return interaction.reply({ content: '❌ Aucun message enregistré pour l\'instant !', ephemeral: true });
+
+    const medals = ['🥇','🥈','🥉'];
+    const lines = sorted.map(([id, count], i) =>
+      `${medals[i] || `**${i+1}.**`} <@${id}> — **${count}** message${count > 1 ? 's' : ''}`
+    );
+
+    const embed = new EmbedBuilder()
+      .setColor(0x5865F2)
+      .setTitle('💬 Classement des messages')
+      .setDescription(lines.join('\n'))
+      .setFooter({ text: 'Comptage depuis le dernier démarrage du bot' })
+      .setTimestamp();
+
+    return interaction.reply({ embeds: [embed] });
+  }
+
+  // ── SONDAGE ──
+  if (cmd === 'sondage') {
+    const question = interaction.options.getString('question');
+    const choix = [
+      interaction.options.getString('choix1'),
+      interaction.options.getString('choix2'),
+      interaction.options.getString('choix3'),
+      interaction.options.getString('choix4'),
+    ].filter(Boolean);
+
+    const emojis = ['1️⃣','2️⃣','3️⃣','4️⃣'];
+    const description = choix.map((c, i) => `${emojis[i]} ${c}`).join('\n\n');
+
+    const embed = new EmbedBuilder()
+      .setColor(0x5865F2)
+      .setTitle(`📝 Sondage`)
+      .setDescription(`**${question}**\n\n${description}`)
+      .setFooter({ text: `Sondage créé par ${interaction.user.username}` })
+      .setTimestamp();
+
+    const msg = await interaction.reply({ embeds: [embed], fetchReply: true });
+
+    // Ajouter les réactions automatiquement
+    for (let i = 0; i < choix.length; i++) {
+      await msg.react(emojis[i]);
+    }
+  }
 }
 
 // ─────────────────────────────────────────
@@ -285,6 +490,7 @@ async function showUserMenu(interaction) {
       { label: '🎲 Lancer un dé', description: 'Dé à 6 faces', value: 'de', emoji: '🎲' },
       { label: '😂 Blague', description: 'Une blague aléatoire', value: 'blague', emoji: '😂' },
       { label: '🕐 Heure & Date', description: 'Heure et date actuelles', value: 'heure', emoji: '🕐' },
+      { label: '💬 Top messages', description: 'Les membres les plus actifs', value: 'topmsg', emoji: '💬' },
     ]);
 
   const row = new ActionRowBuilder().addComponents(menu);
@@ -358,6 +564,13 @@ async function handleStringSelect(interaction) {
           { name: '📅 Date', value: now.toLocaleDateString('fr-FR', { weekday:'long', year:'numeric', month:'long', day:'numeric' }), inline: true },
           { name: '🕐 Heure (UTC)', value: now.toLocaleTimeString('fr-FR'), inline: true },
         ).setTimestamp()], ephemeral: true });
+    }
+    if (val === 'topmsg') {
+      const sorted = [...msgData.entries()].sort((a,b) => b[1]-a[1]).slice(0,10);
+      if (!sorted.length) return interaction.reply({ content: '❌ Aucun message enregistré pour l\'instant !', ephemeral: true });
+      const medals = ['🥇','🥈','🥉'];
+      const lines = sorted.map(([id, count], i) => `${medals[i]||`**${i+1}.**`} <@${id}> — **${count}** message${count>1?'s':''}`);
+      return interaction.reply({ embeds: [new EmbedBuilder().setColor(0x5865F2).setTitle('💬 Classement des messages').setDescription(lines.join('\n')).setTimestamp()], ephemeral: true });
     }
   }
 
