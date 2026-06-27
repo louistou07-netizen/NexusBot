@@ -1,0 +1,12 @@
+{
+  "name": "nexusbot",
+  "version": "1.0.0",
+  "description": "Bot Discord NexusBot avec panel admin /interface",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.15.2"
+  }
+}
